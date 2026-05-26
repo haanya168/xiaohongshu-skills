@@ -5,8 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import time
+from typing import TYPE_CHECKING
 
-from .cdp import Page
+if TYPE_CHECKING:
+    from .cdp import Page as _CdpPage
+    from .playwright_page import PlaywrightPage as _PwPage
+
+    Page = _CdpPage | _PwPage
+
 from .errors import PublishError, UploadTimeoutError
 from .publish import (
     _click_publish_tab,

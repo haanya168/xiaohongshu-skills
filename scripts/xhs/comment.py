@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import logging
+import time
+from typing import TYPE_CHECKING
 
-from .cdp import Page
+if TYPE_CHECKING:
+    from .cdp import Page as _CdpPage
+    from .playwright_page import PlaywrightPage as _PwPage
+
+    Page = _CdpPage | _PwPage
+
 from .feed_detail import _check_end_container, _check_page_accessible, _get_comment_count
 from .human import sleep_random
 from .selectors import (

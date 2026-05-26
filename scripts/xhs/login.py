@@ -7,11 +7,17 @@ import logging
 import os
 import tempfile
 import time
+from typing import TYPE_CHECKING
 
 _QR_DIR = os.path.join(tempfile.gettempdir(), "xhs")
 _QR_FILE = os.path.join(_QR_DIR, "login_qrcode.png")
 
-from .cdp import Page
+if TYPE_CHECKING:
+    from .cdp import Page as _CdpPage
+    from .playwright_page import PlaywrightPage as _PwPage
+
+    Page = _CdpPage | _PwPage
+
 from .errors import RateLimitError
 from .human import sleep_random
 from .selectors import (

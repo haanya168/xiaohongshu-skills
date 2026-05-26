@@ -8,8 +8,14 @@ import random
 import re
 import time
 import urllib.parse
+from typing import TYPE_CHECKING
 
-from .cdp import Page
+if TYPE_CHECKING:
+    from .cdp import Page as _CdpPage
+    from .playwright_page import PlaywrightPage as _PwPage
+
+    Page = _CdpPage | _PwPage
+
 from .errors import NoFeedDetailError, PageNotAccessibleError
 from .human import (
     BUTTON_CLICK_INTERVAL,

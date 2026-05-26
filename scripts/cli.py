@@ -128,6 +128,8 @@ def _qrcode_fallback(browser, page, args: argparse.Namespace) -> None:
 
 def cmd_check_login(args: argparse.Namespace) -> None:
     """检查登录状态，未登录时自动获取二维码。"""
+    import base64
+
     from xhs.login import fetch_qrcode, make_qrcode_url, save_qrcode_to_file
 
     browser, page = _connect(args)
@@ -146,6 +148,7 @@ def cmd_check_login(args: argparse.Namespace) -> None:
             "login_method": "qrcode",
             "qrcode_path": qrcode_path,
             "qrcode_image_url": image_url,
+            "qrcode_base64": "data:image/png;base64," + base64.b64encode(png_bytes).decode(),
             "hint": "未登录，二维码已自动生成。扫码后运行 wait-login 等待登录结果",
         }
         if login_url:
@@ -157,6 +160,8 @@ def cmd_check_login(args: argparse.Namespace) -> None:
 
 def cmd_login(args: argparse.Namespace) -> None:
     """登录（扫码，阻塞等待完成）。"""
+    import base64
+
     from xhs.login import fetch_qrcode, make_qrcode_url, save_qrcode_to_file, wait_for_login
 
     browser, page = _connect(args)
@@ -170,7 +175,11 @@ def cmd_login(args: argparse.Namespace) -> None:
         image_url, login_url = make_qrcode_url(png_bytes)
         _open_file_if_display(qrcode_path)
 
-        result: dict = {"qrcode_path": qrcode_path, "qrcode_image_url": image_url}
+        result: dict = {
+            "qrcode_path": qrcode_path,
+            "qrcode_image_url": image_url,
+            "qrcode_base64": "data:image/png;base64," + base64.b64encode(png_bytes).decode(),
+        }
         if login_url:
             result["qr_login_url"] = login_url
         logger.info("二维码已生成，等待扫码...")
@@ -186,6 +195,8 @@ def cmd_login(args: argparse.Namespace) -> None:
 
 def cmd_get_qrcode(args: argparse.Namespace) -> None:
     """获取登录二维码截图并立即返回（非阻塞）。"""
+    import base64
+
     from xhs.login import fetch_qrcode, make_qrcode_url, save_qrcode_to_file
 
     browser, page = _connect(args)
@@ -205,6 +216,7 @@ def cmd_get_qrcode(args: argparse.Namespace) -> None:
         result: dict = {
             "qrcode_path": qrcode_path,
             "qrcode_image_url": image_url,
+            "qrcode_base64": "data:image/png;base64," + base64.b64encode(png_bytes).decode(),
             "message": "二维码已生成，请扫码登录。扫码后运行 wait-login 等待登录结果。",
         }
         if login_url:
@@ -778,12 +790,23 @@ def cmd_publish_video(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xhs-cli",
-        description="小红书自动化 CLI（Extension Bridge 版）",
+        description="小红书自动化 CLI（Playwright 版）",
     )
     parser.add_argument(
-        "--bridge-url",
-        default="ws://localhost:9333",
-        help="Bridge server WebSocket 地址 (default: ws://localhost:9333)",
+        "--user-data-dir",
+        default=None,
+        help="浏览器 user data 目录（默认 ~/.xhs/browser_data）",
+    )
+    parser.add_argument(
+        "--headed",
+        action="store_true",
+        default=False,
+        help="以有头模式运行浏览器（默认无头）",
+    )
+    parser.add_argument(
+        "--channel",
+        default="chromium",
+        help="浏览器 channel: chromium|chrome|msedge (default: chromium)",
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)

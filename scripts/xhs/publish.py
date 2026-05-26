@@ -7,8 +7,14 @@ import logging
 import random
 import re
 import time
+from typing import TYPE_CHECKING
 
-from .cdp import Page
+if TYPE_CHECKING:
+    from .cdp import Page as _CdpPage
+    from .playwright_page import PlaywrightPage as _PwPage
+
+    Page = _CdpPage | _PwPage
+
 from .errors import (
     AccountRiskControlError,
     ContentTooLongError,

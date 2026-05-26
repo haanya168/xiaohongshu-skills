@@ -300,11 +300,12 @@ class PlaywrightPage:
         self._page.evaluate("window.__xhs404Diagnostics = []")
 
     def analyze_risk_control(self, probe_urls: list[str] | None = None) -> dict:
+        urls_json = json.dumps(probe_urls or [])
         return self._page.evaluate(
             f"""
             (() => {{
                 if (typeof window.__xhsRiskAnalyzer === 'function') {{
-                    return window.__xhsRiskAnalyzer({json.dumps(probe_urls || [])});
+                    return window.__xhsRiskAnalyzer({urls_json});
                 }}
                 return {{risk_level: 'unknown', issues: [], message: '风控分析脚本未注入'}};
             }})()
