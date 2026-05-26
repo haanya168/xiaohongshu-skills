@@ -1,7 +1,7 @@
-"""统一 CLI 入口（Extension Bridge 版本）
+"""统一 CLI 入口（Playwright 版本）
 
-通过浏览器扩展 Bridge 连接用户已打开的浏览器，无需 Chrome 调试端口。
-先启动 bridge_server.py，并在浏览器中安装 XHS Bridge 扩展，再运行此 CLI。
+通过 Playwright 控制浏览器，适用于服务器端无浏览器扩展的环境。
+登录态通过 persistent context 持久化，QR 码以 base64 图片输出。
 
 输出: JSON（ensure_ascii=False）
 退出码: 0=成功, 1=未登录, 2=错误
@@ -53,11 +53,15 @@ def _open_file_if_display(path: str) -> None:
         logger.debug("无法自动打开文件: %s", path)
 
 
-# ─── Bridge 连接 ──────────────────────────────────────────────────────────────
+# ─── Playwright 连接 ──────────────────────────────────────────────────────────
 
 
-class _DummyBrowser:
-    """空 browser 对象，保持与旧代码的兼容性。"""
+class _BrowserWrapper:
+    """包装 Playwright 生命周期，保持与旧代码 browser.close() 接口兼容。"""
+
+    def __init__(self, context, pw) -> None:
+        self._context = context
+        self._pw = pw
 
     def close(self) -> None:
         pass
@@ -65,85 +69,27 @@ class _DummyBrowser:
     def close_page(self, page) -> None:
         pass
 
-
-def _ensure_bridge_ready(bridge_url: str) -> None:
-    """确保 bridge server 在运行、浏览器扩展已连接。若未就绪则自动启动。"""
-    import subprocess
-    import time
-    from pathlib import Path
-
-    from xhs.bridge import BridgePage
-
-    page = BridgePage(bridge_url)
-
-    # ── 1. 检查 bridge server ────────────────────────────────────────
-    if not page.is_server_running():
-        logger.info("Bridge server 未运行，正在启动...")
-        scripts_dir = Path(__file__).parent
-        kwargs: dict = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        subprocess.Popen(
-            [sys.executable, str(scripts_dir / "bridge_server.py")],
-            **kwargs,
-        )
-        for _ in range(10):
-            time.sleep(1)
-            if page.is_server_running():
-                logger.info("Bridge server 已启动")
-                break
-        else:
-            logger.warning("Bridge server 启动超时，请手动运行 bridge_server.py")
-            return
-
-    # ── 2. 检查扩展是否连接 ──────────────────────────────────────────
-    if page.is_extension_connected():
-        return
-
-    logger.info("浏览器扩展未连接，正在打开 Chrome...")
-    _open_chrome()
-
-    for _ in range(20):
-        time.sleep(1)
-        if page.is_extension_connected():
-            logger.info("浏览器扩展已连接")
-            return
-    logger.warning("等待扩展连接超时，请确认 Chrome 已安装 XHS Bridge 扩展并已启用")
-
-
-def _open_chrome() -> None:
-    """尝试启动 Chrome 浏览器。"""
-    import subprocess
-
-    candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            subprocess.Popen([path])
-            return
-    # macOS / Linux fallback
-    for cmd in [["open", "-a", "Google Chrome"], ["google-chrome"], ["chromium-browser"]]:
-        try:
-            subprocess.Popen(cmd)
-            return
-        except FileNotFoundError:
-            continue
-    logger.warning("找不到 Chrome，请手动打开浏览器")
+    def shutdown(self) -> None:
+        from xhs.playwright_page import cleanup_playwright
+        cleanup_playwright()
 
 
 def _connect(args: argparse.Namespace):
-    """返回 (browser, page)，browser 为空对象，page 通过 Extension Bridge 操作浏览器。"""
-    from xhs.bridge import BridgePage
+    """返回 (browser, page)，通过 Playwright persistent context 操作浏览器。"""
+    from xhs.playwright_page import PlaywrightPage, create_playwright_page
 
-    bridge_url = getattr(args, "bridge_url", "ws://localhost:9333")
-    _ensure_bridge_ready(bridge_url)
-    return _DummyBrowser(), BridgePage(bridge_url)
+    headless = not getattr(args, "headed", False)
+    user_data_dir = getattr(args, "user_data_dir", None)
+    channel = getattr(args, "channel", "chromium")
+
+    page, context, pw = create_playwright_page(
+        user_data_dir=user_data_dir,
+        headless=headless,
+        channel=channel,
+    )
+    return _BrowserWrapper(context, pw), page
 
 
-# _connect_saved_tab / _connect_existing 在 bridge 模式下与 _connect 等价
 _connect_saved_tab = _connect
 _connect_existing = _connect
 
