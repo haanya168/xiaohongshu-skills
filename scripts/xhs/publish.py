@@ -42,14 +42,15 @@ from .selectors import (
     UPLOAD_INPUT,
     VISIBILITY_DROPDOWN,
     VISIBILITY_OPTIONS,
+    USER_PROFILE_NAV_LINK,
 )
 from .types import PublishImageContent
-from .urls import PUBLISH_URL
+from .urls import EXPLORE_URL, PUBLISH_URL
 
 logger = logging.getLogger(__name__)
 
 
-def publish_image_content(page: Page, content: PublishImageContent) -> None:
+def publish_image_content(page: Page, content: PublishImageContent) -> dict:
     """发布图文内容（填写表单 + 点击发布）。
 
     Args:
@@ -63,7 +64,7 @@ def publish_image_content(page: Page, content: PublishImageContent) -> None:
         ContentTooLongError: 正文超长。
     """
     fill_publish_form(page, content)
-    click_publish_button(page)
+    return click_publish_button(page, expected_title=content.title)
 
 
 def fill_publish_form(page: Page, content: PublishImageContent) -> None:
@@ -119,7 +120,7 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
     )
 
 
-def click_publish_button(page: Page) -> None:
+def click_publish_button(page: Page, expected_title: str | None = None) -> dict:
     """触发发布。
 
     XHS 把发布/暂存按钮包成 <xhs-publish-btn> Vue web component + closed shadow DOM。
@@ -228,8 +229,9 @@ def click_publish_button(page: Page) -> None:
                 };
             });
 
-            // Layer 4: DOM MutationObserver — toast 出现"违反/违规/禁止发笔记"等关键词
+            // Layer 4: DOM MutationObserver — toast 出现成功/失败关键词
             const RISK_KW = /违反|违规|禁止发笔记|审核未通过|账号异常|无法发布/;
+            const SUCCESS_KW = /发布成功|发布完成|已发布|笔记发布成功/;
             const obs = new MutationObserver((muts) => {
                 if (window.__xhsPublishResult) return;
                 muts.forEach((m) => {
@@ -237,6 +239,15 @@ def click_publish_button(page: Page) -> None:
                         if (n.nodeType !== 1) return;
                         const txt = (n.textContent || '').trim();
                         if (txt.length === 0 || txt.length > 300) return;
+                        if (SUCCESS_KW.test(txt)) {
+                            capture('toast', {
+                                code: 0,
+                                success: true,
+                                msg: txt,
+                                cls: (n.className || '').toString().slice(0, 80),
+                            });
+                            return;
+                        }
                         if (!RISK_KW.test(txt)) return;
                         capture('toast', {
                             code: -9136,  // 默认风控码
@@ -248,19 +259,50 @@ def click_publish_button(page: Page) -> None:
             });
             obs.observe(document.body, {childList: true, subtree: true});
             window.__xhsPublishObs = obs;
+            const startHref = window.location.href;
+            const navTimer = setInterval(() => {
+                if (window.__xhsPublishResult) { clearInterval(navTimer); return; }
+                const href = window.location.href;
+                if (href === startHref) return;
+                if (/\\/explore\\//.test(href)) {
+                    capture('nav', {code: 0, success: true, note_url: href});
+                    clearInterval(navTimer);
+                }
+            }, 300);
         })()
         """
     )
 
-    # 2) dispatchEvent 触发发布
+    # 2) 优先点击 closed shadow DOM 内真实按钮
     fire_result = page.evaluate(
         """
         (() => {
             const host = document.querySelector('xhs-publish-btn[is-publish="true"]');
             if (!host) return 'not_found';
             if (host.getAttribute('submit-disabled') === 'true') return 'disabled';
-            host.dispatchEvent(new CustomEvent('publish', {bubbles: true, cancelable: true}));
-            return 'fired';
+
+            const realButton = host._sr?.querySelector('button.ce-btn.bg-red');
+            if (realButton) {
+                const rect = realButton.getBoundingClientRect();
+                return {
+                    mode: 'shadow_button',
+                    x: rect.left + rect.width / 2,
+                    y: rect.top + rect.height / 2,
+                };
+            }
+
+            // 兜底：宿主上公开的方法会从真实内部节点派发 composed publish 事件。
+            if (typeof host._onPublish === 'function') {
+                host._onPublish();
+                return {mode: 'host_method'};
+            }
+
+            host.dispatchEvent(new CustomEvent('publish', {
+                bubbles: true,
+                composed: true,
+                cancelable: true,
+            }));
+            return {mode: 'host_dispatch'};
         })()
         """
     )
@@ -268,9 +310,13 @@ def click_publish_button(page: Page) -> None:
         raise PublishError("未找到 <xhs-publish-btn> 发布按钮容器")
     if fire_result == "disabled":
         raise PublishError("发布按钮 submit-disabled=true，不可发布")
+    if isinstance(fire_result, dict) and fire_result.get("mode") == "shadow_button":
+        page.mouse_click(float(fire_result["x"]), float(fire_result["y"]))
+    logger.info("发布触发方式: %s", fire_result)
 
-    # 3) 轮询等待 publish API 响应（15s 超时）
-    deadline = time.monotonic() + 15
+    # 3) 轮询等待 publish API 响应。
+    # 发布前会先走验证码/风控脚本、主题推荐、预览素材处理等前置步骤，20s 容易误判。
+    deadline = time.monotonic() + 60
     result = None
     while time.monotonic() < deadline:
         result = page.evaluate("window.__xhsPublishResult")
@@ -279,9 +325,11 @@ def click_publish_button(page: Page) -> None:
         time.sleep(0.3)
 
     if not result:
-        logger.warning("15s 内未捕获到任何发布反馈（XHR/console/toast 都没匹配）")
-        time.sleep(2)
-        return
+        logger.warning("未捕获到任何发布反馈（XHR/console/toast/nav 都没匹配），开始用个人主页校验发布结果")
+        verified = _verify_published_by_profile(page, expected_title, timeout=30.0)
+        if verified:
+            return verified
+        raise PublishError("发布后未捕获到反馈，且未在个人主页找到该笔记，可能发布失败或仍在审核/延迟展示")
 
     # 4) 解析业务码
     source = result.get("source", "unknown")
@@ -293,7 +341,7 @@ def click_publish_button(page: Page) -> None:
     if code == 0 or success is True:
         logger.info("发布成功")
         time.sleep(2)
-        return
+        return result
 
     # XHS 风控类业务码（-913x 段）+ 关键词兜底
     is_risk_control = (
@@ -308,22 +356,120 @@ def click_publish_button(page: Page) -> None:
     raise PublishError(f"发布失败：code={code} msg={msg!r}")
 
 
+def _verify_published_by_profile(
+    page: Page,
+    expected_title: str | None,
+    timeout: float = 30.0,
+) -> dict | None:
+    if not expected_title:
+        return None
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        page.navigate(EXPLORE_URL)
+        page.wait_for_load(timeout=60)
+        time.sleep(2)
+
+        profile_href = page.evaluate(
+            f"""
+            (() => {{
+                const a = document.querySelector({json.dumps(USER_PROFILE_NAV_LINK)});
+                return a ? a.getAttribute('href') : '';
+            }})()
+            """
+        )
+        if not profile_href:
+            time.sleep(1)
+            continue
+
+        if profile_href.startswith("/"):
+            page.navigate("https://www.xiaohongshu.com" + profile_href)
+        else:
+            page.navigate(profile_href)
+        page.wait_for_load(timeout=60)
+        time.sleep(3)
+
+        titles: list[str] = page.evaluate(
+            """
+            (() => {
+                const sels = [
+                    'section.note-item .footer .title span',
+                    'section.note-item .title span',
+                    '.note-item .footer .title span',
+                    '.note-item .title span',
+                    '.note-item .footer .title',
+                    '.note-item .title',
+                ];
+                const out = [];
+                for (const sel of sels) {
+                    document.querySelectorAll(sel).forEach((n) => {
+                        const t = (n.textContent || '').trim();
+                        if (t) out.push(t);
+                    });
+                    if (out.length) break;
+                }
+                return out;
+            })()
+            """
+        )
+        if any(t == expected_title for t in (titles or [])):
+            return {
+                "source": "profile",
+                "code": 0,
+                "success": True,
+                "msg": "已在个人主页找到新发布的笔记",
+                "title": expected_title,
+            }
+
+        time.sleep(2)
+
+    return None
+
+
 def save_as_draft(page: Page) -> None:
     """点击「暂存离开」按钮保存草稿。"""
     clicked = page.evaluate(
         """
         (() => {
+            const host = document.querySelector('xhs-publish-btn[is-save-draft="true"]');
+            if (host && host.getAttribute('save-disabled') !== 'true') {
+                const realButton = host._sr?.querySelector('button.ce-btn.white');
+                if (realButton) {
+                    const rect = realButton.getBoundingClientRect();
+                    return {
+                        mode: 'shadow_button',
+                        x: rect.left + rect.width / 2,
+                        y: rect.top + rect.height / 2,
+                    };
+                }
+                if (typeof host._onSave === 'function') {
+                    host._onSave();
+                    return {mode: 'host_method'};
+                }
+                host.dispatchEvent(new CustomEvent('save', {
+                    bubbles: true,
+                    composed: true,
+                    cancelable: true,
+                }));
+                return {mode: 'host_dispatch'};
+            }
+
             const buttons = document.querySelectorAll('button.custom-button');
             for (const btn of buttons) {
                 if (btn.textContent.trim() === '暂存离开') {
                     btn.click();
-                    return true;
+                    return {mode: 'legacy_button'};
                 }
             }
-            return false;
+            return null;
         })()
         """
     )
+    if isinstance(clicked, dict) and clicked.get("mode") == "shadow_button":
+        page.mouse_click(float(clicked["x"]), float(clicked["y"]))
+        time.sleep(2)
+        logger.info("已点击 closed shadow DOM 中的「暂存离开」按钮")
+        return
     if clicked:
         time.sleep(2)
         logger.info("已点击「暂存离开」，内容已保存到草稿箱")

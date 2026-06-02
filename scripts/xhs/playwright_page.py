@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import base64
+import contextlib
 import json
 import logging
 import os
@@ -14,7 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import BrowserContext, Page as PwPage, Playwright, sync_playwright
+from playwright.sync_api import BrowserContext, Playwright, sync_playwright
+from playwright.sync_api import Page as PwPage
 
 from .errors import CDPError, ElementNotFoundError
 
@@ -44,18 +45,14 @@ class PlaywrightPage:
         current = self._page.url or ""
         if _XHS_URL_PREFIX in current and _XHS_URL_PREFIX in url:
             self._page.evaluate(f'window.location.href = "{url}"')
-            try:
+            with contextlib.suppress(Exception):
                 self._page.wait_for_load_state("domcontentloaded", timeout=30000)
-            except Exception:
-                pass
         else:
             self._page.goto(url, wait_until="domcontentloaded", timeout=60000)
 
     def wait_for_load(self, timeout: float = 60.0) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._page.wait_for_load_state("load", timeout=int(timeout * 1000))
-        except Exception:
-            pass
 
     def wait_dom_stable(self, timeout: float = 10.0, interval: float = 0.5) -> None:
         last_size = -1
@@ -101,8 +98,8 @@ class PlaywrightPage:
         try:
             self._page.wait_for_selector(selector, timeout=int(timeout * 1000))
             return "found"
-        except Exception:
-            raise ElementNotFoundError(selector)
+        except Exception as exc:
+            raise ElementNotFoundError(selector) from exc
 
     # ─── 元素操作 ────────────────────────────────────────────────
 
@@ -228,7 +225,9 @@ class PlaywrightPage:
             f"""
             (() => {{
                 const els = document.querySelectorAll({json.dumps(selector)});
-                if (els[{index}]) els[{index}].scrollIntoView({{behavior: 'smooth', block: 'center'}});
+                if (els[{index}]) els[{index}].scrollIntoView(
+                    {{behavior: 'smooth', block: 'center'}}
+                );
             }})()
             """
         )
@@ -330,7 +329,6 @@ class PlaywrightPage:
     # ─── 鼠标轨迹模拟 ────────────────────────────────────────────
 
     def simulate_reading_mouse(self, duration_ms: int = 3000) -> None:
-        import math as _math
 
         vw = self._page.evaluate("window.innerWidth || 1280") or 1280
         vh = self._page.evaluate("window.innerHeight || 800") or 800
@@ -398,6 +396,13 @@ def create_playwright_page(
     data_dir = user_data_dir or os.getenv("XHS_USER_DATA_DIR", _DEFAULT_USER_DATA_DIR)
     Path(data_dir).mkdir(parents=True, exist_ok=True)
 
+    # 检测外部 Chrome（服务器环境通常预装了）
+    chrome_bin = None
+    if os.getenv("XHS_CHROME_BIN") and os.access(os.getenv("XHS_CHROME_BIN"), os.X_OK):
+        chrome_bin = os.getenv("XHS_CHROME_BIN")
+    elif os.access("/app/chrome-linux64/chrome", os.X_OK):
+        chrome_bin = "/app/chrome-linux64/chrome"
+
     pw = sync_playwright().start()
     _pw_instance = pw
 
@@ -407,28 +412,27 @@ def create_playwright_page(
         "--no-default-browser-check",
     ]
 
-    context = pw.chromium.launch_persistent_context(
-        user_data_dir=data_dir,
-        headless=headless,
-        channel=channel if channel != "chromium" else None,
-        args=launch_args,
-        viewport={"width": 1440, "height": 900},
-        user_agent=(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-        ),
-        locale="zh-CN",
-        timezone_id="Asia/Shanghai",
-    )
+    launch_kwargs: dict[str, Any] = {
+        "user_data_dir": data_dir,
+        "headless": headless,
+        "args": launch_args,
+        "viewport": {"width": 1440, "height": 900},
+        "locale": "zh-CN",
+        "timezone_id": "Asia/Shanghai",
+    }
+
+    if chrome_bin:
+        logger.info("使用外部 Chrome: %s", chrome_bin)
+        launch_kwargs["executable_path"] = chrome_bin
+    elif channel != "chromium":
+        launch_kwargs["channel"] = channel
+
+    context = pw.chromium.launch_persistent_context(**launch_kwargs)
     _pw_context = context
 
     _apply_stealth_scripts(context)
 
-    if context.pages:
-        page = context.pages[0]
-    else:
-        page = context.new_page()
-
+    page = context.pages[0] if context.pages else context.new_page()
     _pw_page = page
 
     return PlaywrightPage(page, context, pw), context, pw
@@ -491,13 +495,17 @@ def _apply_stealth_scripts(context: BrowserContext) -> None:
         });
 
         // iframe contentWindow
-        const origGetter = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow').get;
+        const getter = Object.getOwnPropertyDescriptor(
+            HTMLIFrameElement.prototype, 'contentWindow'
+        ).get;
         Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
             get: function() {
-                const win = origGetter.call(this);
+                const win = getter.call(this);
                 if (win) {
                     try {
-                        Object.defineProperty(win.navigator, 'webdriver', { get: () => undefined });
+                        Object.defineProperty(win.navigator, 'webdriver', {
+                            get: () => undefined
+                        });
                     } catch(e) {}
                 }
                 return win;
@@ -543,7 +551,9 @@ def _apply_stealth_scripts(context: BrowserContext) -> None:
                 const state = window.__INITIAL_STATE__;
                 if (state) {
                     ps.has_initial_state = true;
-                    ps.user_logged_in = !!(state?.user?.userInfo?.userId || state?.login?.userInfo?.userId);
+                    const u1 = state?.user?.userInfo?.userId;
+                    const u2 = state?.login?.userInfo?.userId;
+                    ps.user_logged_in = !!(u1 || u2);
                 } else {
                     ps.has_initial_state = false;
                 }
@@ -573,14 +583,10 @@ def cleanup_playwright() -> None:
     """关闭 Playwright 浏览器和进程。"""
     global _pw_instance, _pw_context
     if _pw_context:
-        try:
+        with contextlib.suppress(Exception):
             _pw_context.close()
-        except Exception:
-            pass
         _pw_context = None
     if _pw_instance:
-        try:
+        with contextlib.suppress(Exception):
             _pw_instance.stop()
-        except Exception:
-            pass
         _pw_instance = None
