@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+WORKSPACE_ROOT="$(cd "${ROOT}/../.." && pwd)"
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+PIP_INDEX_DEFAULT="https://mirrors.cloud.tencent.com/pypi/simple"
+PIP_EXTRA_DEFAULT="https://mirrors.aliyun.com/pypi/simple"
+export PIP_INDEX_URL="${PIP_INDEX_URL:-$PIP_INDEX_DEFAULT}"
+export PIP_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL:-$PIP_EXTRA_DEFAULT}"
+export PIP_TRUSTED_HOST="${PIP_TRUSTED_HOST:-mirrors.cloud.tencent.com mirrors.aliyun.com}"
+export PIP_DISABLE_PIP_VERSION_CHECK="${PIP_DISABLE_PIP_VERSION_CHECK:-1}"
+
+if ! need_cmd python3; then
+  echo "错误：未找到 python3。" >&2
+  exit 1
+fi
+if ! python3 -m pip --version >/dev/null 2>&1; then
+  echo "错误：未找到 pip（python3 -m pip 不可用）。" >&2
+  exit 1
+fi
+
+if [[ ! -d .venv ]]; then
+  python3 -m venv .venv
+fi
+
+WHEELHOUSE_DIR="${XHS_WHEELHOUSE_DIR:-${WHEELHOUSE_DIR:-}}"
+if [[ -z "${WHEELHOUSE_DIR:-}" ]]; then
+  if [[ -d "$ROOT/wheelhouse" ]] && compgen -G "$ROOT/wheelhouse/*.whl" >/dev/null; then
+    WHEELHOUSE_DIR="$ROOT/wheelhouse"
+  fi
+fi
+
+if [[ -z "${WHEELHOUSE_DIR:-}" ]] || [[ ! -d "$WHEELHOUSE_DIR" ]] || ! compgen -G "$WHEELHOUSE_DIR/*.whl" >/dev/null; then
+  echo "错误：wheelhouse 缺失或为空：${WHEELHOUSE_DIR:-<unset>}" >&2
+  echo "为避免启动时联网下载，本 skill 不会从 PyPI 安装依赖。" >&2
+  exit 1
+fi
+
+DEPS_KEY="$(
+  ROOT="$ROOT" WHEELHOUSE_DIR="$WHEELHOUSE_DIR" python3 - <<'PY'
+import hashlib
+import os
+from pathlib import Path
+
+root = Path(os.environ["ROOT"])
+wheelhouse = Path(os.environ["WHEELHOUSE_DIR"])
+h = hashlib.sha256()
+h.update(b"requests\nwebsockets\n")
+for p in sorted(wheelhouse.glob("*.whl")):
+    st = p.stat()
+    h.update(p.name.encode("utf-8"))
+    h.update(b"\0")
+    h.update(str(st.st_size).encode("utf-8"))
+    h.update(b"\0")
+    h.update(str(int(st.st_mtime)).encode("utf-8"))
+    h.update(b"\0")
+print(h.hexdigest())
+PY
+)"
+MARKER="$ROOT/.venv/.deps-key"
+
+SITE_PACKAGES="$(
+  .venv/bin/python - <<'PY'
+import site
+paths = site.getsitepackages()
+print(paths[0] if paths else site.getusersitepackages())
+PY
+)"
+
+if [[ -f "$MARKER" ]] && [[ "$(cat "$MARKER")" == "$DEPS_KEY" ]]; then
+  :
+else
+  mkdir -p "$SITE_PACKAGES"
+  PIP_ARGS=(
+    --break-system-packages
+    --no-index
+    --find-links "$WHEELHOUSE_DIR"
+    --only-binary=:all:
+    --target "$SITE_PACKAGES"
+    requests
+    websockets
+  )
+  python3 -m pip install "${PIP_ARGS[@]}"
+  printf '%s' "$DEPS_KEY" > "$MARKER"
+fi
+
+if [[ -z "${XHS_CHROME_BIN:-}" ]] || [[ ! -x "${XHS_CHROME_BIN:-}" ]]; then
+  if [[ -x "/app/chrome-linux64/chrome" ]]; then
+    export XHS_CHROME_BIN="/app/chrome-linux64/chrome"
+  elif [[ -x "$ROOT/sources/chrome-linux64/chrome" ]]; then
+    export XHS_CHROME_BIN="$ROOT/sources/chrome-linux64/chrome"
+  elif [[ -x "$WORKSPACE_ROOT/sources/chrome-linux64/chrome" ]]; then
+    export XHS_CHROME_BIN="$WORKSPACE_ROOT/sources/chrome-linux64/chrome"
+  fi
+fi
+
+ZIP_PATH=""
+DEST_DIR=""
+if [[ -z "${XHS_CHROME_BIN:-}" ]] || [[ ! -x "${XHS_CHROME_BIN:-}" ]]; then
+  if [[ -f "$ROOT/sources/chrome-linux64.zip" ]]; then
+    ZIP_PATH="$ROOT/sources/chrome-linux64.zip"
+    DEST_DIR="$ROOT/sources"
+  elif [[ -f "$WORKSPACE_ROOT/sources/chrome-linux64.zip" ]]; then
+    ZIP_PATH="$WORKSPACE_ROOT/sources/chrome-linux64.zip"
+    DEST_DIR="$WORKSPACE_ROOT/sources"
+  fi
+fi
+
+if [[ -n "${ZIP_PATH:-}" ]] && [[ -n "${DEST_DIR:-}" ]]; then
+  echo "Found local Chromium archive: $ZIP_PATH" >&2
+  ZIP_PATH="$ZIP_PATH" DEST_DIR="$DEST_DIR" .venv/bin/python - <<'PY'
+import os
+import zipfile
+
+zip_path = os.environ["ZIP_PATH"]
+dest_dir = os.environ["DEST_DIR"]
+os.makedirs(dest_dir, exist_ok=True)
+with zipfile.ZipFile(zip_path) as z:
+    z.extractall(dest_dir)
+PY
+  if [[ -f "$DEST_DIR/chrome-linux64/chrome" ]]; then
+    chmod +x "$DEST_DIR/chrome-linux64/chrome" || true
+  fi
+  if [[ -x "$DEST_DIR/chrome-linux64/chrome" ]]; then
+    export XHS_CHROME_BIN="$DEST_DIR/chrome-linux64/chrome"
+  fi
+fi
+
+if [[ -z "${XHS_CHROME_BIN:-}" ]] || [[ ! -x "${XHS_CHROME_BIN:-}" ]]; then
+  if need_cmd chromium; then
+    export XHS_CHROME_BIN="$(command -v chromium)"
+  elif need_cmd chromium-browser; then
+    export XHS_CHROME_BIN="$(command -v chromium-browser)"
+  elif need_cmd google-chrome; then
+    export XHS_CHROME_BIN="$(command -v google-chrome)"
+  elif need_cmd chrome; then
+    export XHS_CHROME_BIN="$(command -v chrome)"
+  elif [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
+    export XHS_CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  elif [[ -x "/Applications/Chromium.app/Contents/MacOS/Chromium" ]]; then
+    export XHS_CHROME_BIN="/Applications/Chromium.app/Contents/MacOS/Chromium"
+  else
+    echo "错误：未找到 Chromium/Chrome 可执行文件。" >&2
+    echo "为避免初始化耗时过久，本 skill 不会自动安装浏览器。" >&2
+    echo "请确保浏览器已安装并满足其一：" >&2
+    echo "  - /app/chrome-linux64/chrome" >&2
+    echo "  - $ROOT/sources/chrome-linux64/chrome" >&2
+    echo "  - $WORKSPACE_ROOT/sources/chrome-linux64/chrome" >&2
+    echo "或通过 XHS_CHROME_BIN 显式指定浏览器路径。" >&2
+    exit 1
+  fi
+fi
+
+echo "Bootstrap done: $ROOT/.venv" >&2

@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+set -eu
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(dirname "$DIR")"
+
+export XHS_DRIVER="${XHS_DRIVER:-cdp}"
+export XHS_AUTO_INSTALL="${XHS_AUTO_INSTALL:-1}"
+
+"${ROOT_DIR}/bin/bootstrap"
+exec "${ROOT_DIR}/bin/run-python" "${DIR}/cli.py" "$@"

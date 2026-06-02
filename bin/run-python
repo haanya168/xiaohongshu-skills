@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VENV="$ROOT/.venv"
+PY="$VENV/bin/python"
+WORKSPACE_ROOT="$(cd "${ROOT}/../.." && pwd)"
+
+if [[ ! -x "$PY" ]]; then
+  echo "xiaohongshu-skills: missing skill runtime at $PY" >&2
+  echo "Run: $ROOT/bin/bootstrap" >&2
+  exit 1
+fi
+
+# 确保 scripts 目录在 PYTHONPATH 中
+export PYTHONPATH="${PYTHONPATH:+${PYTHONPATH}:}$ROOT/scripts"
+
+exec "$PY" "$@"

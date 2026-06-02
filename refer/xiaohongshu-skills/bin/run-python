@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VENV="$ROOT/.venv"
+PY="$VENV/bin/python"
+WORKSPACE_ROOT="$(cd "${ROOT}/../.." && pwd)"
+
+PIP_INDEX_DEFAULT="https://mirrors.cloud.tencent.com/pypi/simple"
+PIP_EXTRA_DEFAULT="https://mirrors.aliyun.com/pypi/simple"
+export PIP_INDEX_URL="${PIP_INDEX_URL:-$PIP_INDEX_DEFAULT}"
+export PIP_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL:-$PIP_EXTRA_DEFAULT}"
+export PIP_TRUSTED_HOST="${PIP_TRUSTED_HOST:-mirrors.cloud.tencent.com mirrors.aliyun.com}"
+export PIP_DISABLE_PIP_VERSION_CHECK="${PIP_DISABLE_PIP_VERSION_CHECK:-1}"
+
+if [[ -z "${XHS_CHROME_BIN:-}" ]] || [[ ! -x "${XHS_CHROME_BIN:-}" ]]; then
+  if [[ -x "/app/chrome-linux64/chrome" ]]; then
+    export XHS_CHROME_BIN="/app/chrome-linux64/chrome"
+  elif [[ -x "$ROOT/sources/chrome-linux64/chrome" ]]; then
+    export XHS_CHROME_BIN="$ROOT/sources/chrome-linux64/chrome"
+  elif [[ -x "$WORKSPACE_ROOT/sources/chrome-linux64/chrome" ]]; then
+    export XHS_CHROME_BIN="$WORKSPACE_ROOT/sources/chrome-linux64/chrome"
+  fi
+fi
+
+if [[ ! -x "$PY" ]]; then
+  echo "xiaohongshu-skills: missing skill runtime at $PY" >&2
+  echo "Run: $ROOT/bin/bootstrap" >&2
+  exit 1
+fi
+
+exec "$PY" "$@"

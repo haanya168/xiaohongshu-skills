@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+WORKSPACE_ROOT="$(cd "${ROOT}/../.." && pwd)"
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+PIP_INDEX_DEFAULT="https://mirrors.cloud.tencent.com/pypi/simple"
+PIP_EXTRA_DEFAULT="https://mirrors.aliyun.com/pypi/simple"
+export PIP_INDEX_URL="${PIP_INDEX_URL:-$PIP_INDEX_DEFAULT}"
+export PIP_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL:-$PIP_EXTRA_DEFAULT}"
+export PIP_TRUSTED_HOST="${PIP_TRUSTED_HOST:-mirrors.cloud.tencent.com mirrors.aliyun.com}"
+export PIP_DISABLE_PIP_VERSION_CHECK="${PIP_DISABLE_PIP_VERSION_CHECK:-1}"
+
+if ! need_cmd python3; then
+  echo "错误：未找到 python3。" >&2
+  exit 1
+fi
+if ! python3 -m pip --version >/dev/null 2>&1; then
+  echo "错误：未找到 pip（python3 -m pip 不可用）。" >&2
+  exit 1
+fi
+
+if [[ ! -d .venv ]]; then
+  python3 -m venv .venv
+fi
+
+# ── 依赖安装 ──────────────────────────────────────────────────
+WHEELHOUSE_DIR="${XHS_WHEELHOUSE_DIR:-${WHEELHOUSE_DIR:-}}"
+if [[ -z "${WHEELHOUSE_DIR:-}" ]]; then
+  if [[ -d "$ROOT/wheelhouse" ]] && compgen -G "$ROOT/wheelhouse/*.whl" >/dev/null; then
+    WHEELHOUSE_DIR="$ROOT/wheelhouse"
+  fi
+fi
+
+DEPS=(
+  requests
+  websockets
+  playwright
+)
+
+SITE_PACKAGES="$(
+  .venv/bin/python - <<'PY'
+import site
+paths = site.getsitepackages()
+print(paths[0] if paths else site.getusersitepackages())
+PY
+)"
+
+if [[ -n "${WHEELHOUSE_DIR:-}" ]] && [[ -d "$WHEELHOUSE_DIR" ]] && compgen -G "$WHEELHOUSE_DIR/*.whl" >/dev/null; then
+  # 离线安装：从 wheelhouse 安装 whl 包
+  DEPS_KEY="$(
+    ROOT="$ROOT" WHEELHOUSE_DIR="$WHEELHOUSE_DIR" python3 - <<'PY'
+import hashlib
+import os
+from pathlib import Path
+
+root = Path(os.environ["ROOT"])
+wheelhouse = Path(os.environ["WHEELHOUSE_DIR"])
+h = hashlib.sha256()
+for dep in ["requests", "websockets", "playwright"]:
+    h.update(dep.encode("utf-8"))
+    h.update(b"\n")
+for p in sorted(wheelhouse.glob("*.whl")):
+    st = p.stat()
+    h.update(p.name.encode("utf-8"))
+    h.update(b"\0")
+    h.update(str(st.st_size).encode("utf-8"))
+    h.update(b"\0")
+    h.update(str(int(st.st_mtime)).encode("utf-8"))
+    h.update(b"\0")
+print(h.hexdigest())
+PY
+  )"
+  MARKER="$ROOT/.venv/.deps-key"
+
+  if [[ ! -f "$MARKER" ]] || [[ "$(cat "$MARKER")" != "$DEPS_KEY" ]]; then
+    mkdir -p "$SITE_PACKAGES"
+    PIP_ARGS=(
+      --break-system-packages
+      --no-index
+      --find-links "$WHEELHOUSE_DIR"
+      --only-binary=:all:
+      --target "$SITE_PACKAGES"
+      "${DEPS[@]}"
+    )
+    python3 -m pip install "${PIP_ARGS[@]}"
+    printf '%s' "$DEPS_KEY" > "$MARKER"
+  fi
+else
+  # 在线安装：通过 pip 安装
+  if [[ ! -f "$ROOT/.venv/.online-deps" ]]; then
+    .venv/bin/python -m pip install "${DEPS[@]}"
+    touch "$ROOT/.venv/.online-deps"
+  fi
+fi
+
+# ── Playwright 浏览器 ─────────────────────────────────────────
+# 优先复用服务器上已有的 Chrome，没有时才让 Playwright 自己安装
+_CHROME_FOUND=""
+if [[ -n "${XHS_CHROME_BIN:-}" ]] && [[ -x "${XHS_CHROME_BIN:-}" ]]; then
+  _CHROME_FOUND="$XHS_CHROME_BIN"
+elif [[ -x "/app/chrome-linux64/chrome" ]]; then
+  _CHROME_FOUND="/app/chrome-linux64/chrome"
+fi
+
+if [[ -n "$_CHROME_FOUND" ]]; then
+  echo "检测到外部 Chrome: $_CHROME_FOUND，跳过 Playwright 浏览器安装" >&2
+else
+  # Playwright 默认安装到 ~/.cache/ms-playwright/
+  # 离线环境可预先把浏览器包放在该目录
+  if ! .venv/bin/python -m playwright install chromium --with-deps --dry-run 2>/dev/null | grep -q "already installed"; then
+    echo "安装 Playwright Chromium 浏览器..." >&2
+    .venv/bin/python -m playwright install chromium --with-deps
+  fi
+fi
+
+# ── 将 scripts 目录加入 PYTHONPATH ───────────────────────────
+if ! grep -q "$ROOT/scripts" "$ROOT/.venv/bin/activate" 2>/dev/null; then
+  echo "export PYTHONPATH=\"\${PYTHONPATH:+\$PYTHONPATH:}$ROOT/scripts\"" >> "$ROOT/.venv/bin/activate"
+fi
+
+echo "Bootstrap done: $ROOT/.venv" >&2
